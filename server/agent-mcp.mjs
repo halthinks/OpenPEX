@@ -64,7 +64,8 @@ export function startAgentMCP({
       send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON.' } });
       return;
     }
-    if (message.id === undefined) return;
+    if (!message || typeof message !== 'object' || Array.isArray(message) || message.id === undefined)
+      return;
     const reply = (result) => send({ jsonrpc: '2.0', id: message.id, result });
     if (message.method === 'initialize')
       return reply({

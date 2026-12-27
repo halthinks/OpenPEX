@@ -7,7 +7,7 @@ import express from 'express';
 import { createComponentModelStore, registerComponentModels } from './component-models.mjs';
 import { componentStepRequestBytes } from './component-step-format.mjs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { atomicWrite } from './atomic-write.mjs';
 import { createWorkspaceRecoveryStore } from './workspace-storage.mjs';
@@ -180,6 +180,10 @@ export async function startServer({
       );
     next();
   });
+  const sameToken = (offered) => {
+    if (typeof offered !== 'string' || offered.length !== token.length) return false;
+    return timingSafeEqual(Buffer.from(offered), Buffer.from(token));
+  };
   app.use((req, res, next) => {
     if (!['127.0.0.1', 'localhost'].includes(req.hostname))
       return res.status(403).json({ error: 'Invalid host.' });
@@ -187,6 +191,7 @@ export async function startServer({
     if (origin && origin !== base && origin !== devOrigin)
       return res.status(403).json({ error: 'Cross-origin request rejected.' });
     if (origin && origin === devOrigin) {
+      res.vary('Origin');
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-OpenPE-Token');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
@@ -201,7 +206,7 @@ export async function startServer({
       isPost && (req.path === '/chat/answer' || /^\/agent-questions\/[^/]+\/?$/i.test(req.path));
     const isAgentDiscovery = req.method === 'GET' && ['/agents', '/models'].includes(req.path);
     if (rawKiCad.active() ? !isRawChat && !isAgentDiscovery && !isQuestion : isRawChat) {
-      if (req.get('x-openpe-token') !== token)
+      if (!sameToken(req.get('x-openpe-token')))
         return res.status(401).json({ error: 'Session expired. Restart OpenPE.' });
       return res.status(409).json({ error: 'This action is unavailable in the current mode.' });
     }
@@ -210,37 +215,51 @@ export async function startServer({
     next();
   });
   // CLI adapters receive only a per-turn capability token, never the service token.
-  app.post('/api/agent-tools/:bridgeId', express.json({ limit: '32mb' }), async (req, res) => {
-    const bridge = agentBridges.get(req.params.bridgeId);
+  // Authenticate BEFORE parsing up to 32 MB / 256 KB JSON bodies (prevents pre-auth memory DoS).
+  const requireAgentBridge = (bridges, errorMessage) => (req, res, next) => {
+    const bridge = bridges.get(req.params.bridgeId);
     if (!bridge?.authorized(req.get('x-openpe-agent-token')))
-      return res.status(401).json({ error: 'Agent capability connection expired.' });
-    try {
-      const result = await bridge.call(req.body?.tool, req.body?.arguments);
-      if (!res.destroyed) res.json({ result });
-    } catch (error) {
-      if (!res.destroyed) res.status(422).json({ error: String(error.message).slice(0, 4000) });
-    }
-  });
-  app.post('/api/agent-questions/:bridgeId', express.json({ limit: '256kb' }), async (req, res) => {
-    const bridge = questionBridges.get(req.params.bridgeId);
-    if (!bridge?.authorized(req.get('x-openpe-agent-token')))
-      return res.status(401).json({ error: 'Agent question connection expired.' });
-    const control = new AbortController();
-    const disconnect = () => control.abort();
-    res.once('close', disconnect);
-    if (res.destroyed) control.abort();
-    try {
-      const questions = agentQuestions(bridge.provider, req.body?.questions);
-      const answers = await bridge.ask(questions, control.signal);
-      if (!res.destroyed) res.json({ answers });
-    } catch (error) {
-      if (!res.destroyed) res.status(422).json({ error: String(error.message).slice(0, 4000) });
-    } finally {
-      res.off('close', disconnect);
-    }
-  });
+      return res.status(401).json({ error: errorMessage });
+    res.locals.openpeBridge = bridge;
+    next();
+  };
+  app.post(
+    '/api/agent-tools/:bridgeId',
+    requireAgentBridge(agentBridges, 'Agent capability connection expired.'),
+    express.json({ limit: '32mb' }),
+    async (req, res) => {
+      const bridge = res.locals.openpeBridge;
+      try {
+        const result = await bridge.call(req.body?.tool, req.body?.arguments);
+        if (!res.destroyed) res.json({ result });
+      } catch (error) {
+        if (!res.destroyed) res.status(422).json({ error: String(error.message).slice(0, 4000) });
+      }
+    },
+  );
+  app.post(
+    '/api/agent-questions/:bridgeId',
+    requireAgentBridge(questionBridges, 'Agent question connection expired.'),
+    express.json({ limit: '256kb' }),
+    async (req, res) => {
+      const bridge = res.locals.openpeBridge;
+      const control = new AbortController();
+      const disconnect = () => control.abort();
+      res.once('close', disconnect);
+      if (res.destroyed) control.abort();
+      try {
+        const questions = agentQuestions(bridge.provider, req.body?.questions);
+        const answers = await bridge.ask(questions, control.signal);
+        if (!res.destroyed) res.json({ answers });
+      } catch (error) {
+        if (!res.destroyed) res.status(422).json({ error: String(error.message).slice(0, 4000) });
+      } finally {
+        res.off('close', disconnect);
+      }
+    },
+  );
   app.use('/api', (req, res, next) => {
-    if (req.get('x-openpe-token') !== token)
+    if (!sameToken(req.get('x-openpe-token')))
       return res.status(401).json({ error: 'Session expired. Restart OpenPE.' });
     next();
   });
